@@ -1,7 +1,6 @@
 # Azure Key Vault – Secrets Migration Solution
 
-> **Take-home task submission** – Senior Platform Engineer (Cloud)  
-> Demonstrates migrating application secrets from LastPass to Azure Key Vault using Terraform IaC and a secure Azure DevOps pipeline.
+> **Take-home task submission**
 
 ---
 
