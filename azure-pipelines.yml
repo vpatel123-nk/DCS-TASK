@@ -1,0 +1,238 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# azure-pipelines.yml
+#
+# Demonstrates secure secret consumption from Azure Key Vault in an Azure DevOps
+# pipeline. No secrets are hardcoded; all sensitive values flow through the
+# AzureKeyVault task or pipeline variable groups backed by Key Vault.
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+
+variables:
+  - group: govtest-kv-variable-group   # PLACEHOLDER: create this group in AzDO Library
+
+  # Non-sensitive pipeline-level variables (safe to inline)
+  - name: azureServiceConnection
+    value: "AZURE_SERVICE_CONNECTION"  # PLACEHOLDER: your ARM service connection name
+
+  - name: keyVaultName
+    value: "kv-govtest-secrets"        # PLACEHOLDER: matches govtest_key_vault_name
+
+  - name: subscriptionId
+    value: "GOVTEST_SUBSCRIPTION_ID"   # PLACEHOLDER: target subscription
+
+  - name: resourceGroupName
+    value: "rg-govtest-secrets"        # PLACEHOLDER: matches govtest_resource_group_name
+
+stages:
+
+# ════════════════════════════════════════════════════════════════════════════════
+# STAGE 1 – Validate (runs on every push / PR, no secrets required)
+# ════════════════════════════════════════════════════════════════════════════════
+  - stage: Validate
+    displayName: "Validate IaC"
+    jobs:
+      - job: TerraformValidate
+        displayName: "Terraform fmt + validate"
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform"
+            inputs:
+              terraformVersion: "latest"
+
+          - task: TerraformTaskV4@4
+            displayName: "terraform init (backend disabled for validation)"
+            inputs:
+              provider: "azurerm"
+              command: "init"
+              workingDirectory: "$(System.DefaultWorkingDirectory)/iac"
+              commandOptions: "-backend=false"
+
+          - task: TerraformTaskV4@4
+            displayName: "terraform validate"
+            inputs:
+              provider: "azurerm"
+              command: "validate"
+              workingDirectory: "$(System.DefaultWorkingDirectory)/iac"
+
+          - script: terraform fmt -check -recursive iac/
+            displayName: "Check Terraform formatting"
+            workingDirectory: "$(System.DefaultWorkingDirectory)"
+
+# ════════════════════════════════════════════════════════════════════════════════
+# STAGE 2 – Plan (runs on main branch only)
+# ════════════════════════════════════════════════════════════════════════════════
+  - stage: Plan
+    displayName: "Terraform Plan"
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: TerraformPlan
+        displayName: "Generate Terraform plan"
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform"
+            inputs:
+              terraformVersion: "latest"
+
+          - task: TerraformTaskV4@4
+            displayName: "terraform init"
+            inputs:
+              provider: "azurerm"
+              command: "init"
+              workingDirectory: "$(System.DefaultWorkingDirectory)/iac"
+              backendServiceArm: $(azureServiceConnection)
+              # PLACEHOLDER: update these with your real TF state storage details
+              backendAzureRmResourceGroupName:  "rg-tfstate"
+              backendAzureRmStorageAccountName: "sttfstategovtest"
+              backendAzureRmContainerName:      "tfstate"
+              backendAzureRmKey:                "keyvault/terraform.tfstate"
+
+          - task: TerraformTaskV4@4
+            displayName: "terraform plan"
+            inputs:
+              provider: "azurerm"
+              command: "plan"
+              workingDirectory: "$(System.DefaultWorkingDirectory)/iac"
+              environmentServiceNameAzureRM: $(azureServiceConnection)
+              commandOptions: >-
+                -var="govtest_subscription_id=$(subscriptionId)"
+                -var="govtest_location=australiaeast"
+                -var="govtest_resource_group_name=$(resourceGroupName)"
+                -var="govtest_key_vault_name=$(keyVaultName)"
+                -var="govtest_service_name=govtest-app"
+                -out=tfplan
+
+          # Publish plan artifact so the Apply stage can consume it.
+          - publish: $(System.DefaultWorkingDirectory)/iac/tfplan
+            artifact: terraform-plan
+            displayName: "Publish Terraform plan artifact"
+
+# ════════════════════════════════════════════════════════════════════════════════
+# STAGE 3 – Apply (manual approval gate guards production changes)
+# ════════════════════════════════════════════════════════════════════════════════
+  - stage: Apply
+    displayName: "Terraform Apply"
+    dependsOn: Plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: TerraformApply
+        displayName: "Apply Terraform plan"
+        pool:
+          vmImage: ubuntu-latest
+        # 'environment' enables the manual approval gate configured in AzDO.
+        # PLACEHOLDER: create an environment called 'govtest-production' in
+        #              Pipelines → Environments and add an Approvals check.
+        environment: "govtest-production"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: terraform-plan
+                  displayName: "Download plan artifact"
+
+                - task: TerraformInstaller@1
+                  displayName: "Install Terraform"
+                  inputs:
+                    terraformVersion: "latest"
+
+                - task: TerraformTaskV4@4
+                  displayName: "terraform init"
+                  inputs:
+                    provider: "azurerm"
+                    command: "init"
+                    workingDirectory: "$(System.DefaultWorkingDirectory)/iac"
+                    backendServiceArm: $(azureServiceConnection)
+                    backendAzureRmResourceGroupName:  "rg-tfstate"
+                    backendAzureRmStorageAccountName: "sttfstategovtest"
+                    backendAzureRmContainerName:      "tfstate"
+                    backendAzureRmKey:                "keyvault/terraform.tfstate"
+
+                - task: TerraformTaskV4@4
+                  displayName: "terraform apply"
+                  inputs:
+                    provider: "azurerm"
+                    command: "apply"
+                    workingDirectory: "$(System.DefaultWorkingDirectory)/iac"
+                    environmentServiceNameAzureRM: $(azureServiceConnection)
+                    commandOptions: "$(Pipeline.Workspace)/terraform-plan/tfplan"
+
+# ════════════════════════════════════════════════════════════════════════════════
+# STAGE 4 – Consume Secret (demonstrates application-level secret retrieval)
+# ════════════════════════════════════════════════════════════════════════════════
+  - stage: ConsumeSecret
+    displayName: "Demonstrate Secret Consumption"
+    dependsOn: Apply
+    condition: succeeded()
+    jobs:
+      - job: UseSecret
+        displayName: "Retrieve and use secret from Key Vault"
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+
+          # ── Method A: AzureKeyVault task ─────────────────────────────────────
+          # Fetches named secrets from KV and maps them to pipeline variables.
+          # The variable is marked secret automatically – it will be masked in
+          # all log output (shown as ***).
+          - task: AzureKeyVault@2
+            displayName: "Fetch secrets from Key Vault"
+            inputs:
+              azureSubscription: $(azureServiceConnection)  # PLACEHOLDER
+              KeyVaultName: $(keyVaultName)                 # PLACEHOLDER
+              SecretsFilter: "db-admin-password"            # Comma-separated list of secret names
+              RunAsPreJob: false
+
+          # ── Method B: Azure CLI (alternative approach) ───────────────────────
+          # Useful when you need the secret in a script block without the task.
+          # The 'az keyvault secret show' command authenticates via the service
+          # connection's managed identity / service principal automatically.
+          #
+          # - task: AzureCLI@2
+          #   displayName: "Fetch secret via Azure CLI"
+          #   inputs:
+          #     azureSubscription: $(azureServiceConnection)
+          #     scriptType: bash
+          #     scriptLocation: inlineScript
+          #     inlineScript: |
+          #       SECRET=$(az keyvault secret show \
+          #         --vault-name $(keyVaultName) \
+          #         --name db-admin-password \
+          #         --query value -o tsv)
+          #       echo "##vso[task.setvariable variable=DB_ADMIN_PASSWORD;issecret=true]$SECRET"
+
+          # ── Demonstrate usage without leaking the value ───────────────────────
+          # After the AzureKeyVault task, 'db-admin-password' is available as a
+          # pipeline variable. Reference it with $(db-admin-password).
+          # AzDO automatically masks it in logs.
+          - script: |
+              echo "Simulating deployment step that consumes the database password..."
+              # In real usage you would pass the secret to an app config, ARM
+              # parameter, Helm value, or environment variable – never echo it.
+              # Example: set an env var for a downstream tool
+              export DB_CONNECTION_STRING="Server=sql.example.com;User=admin;Password=$(db-admin-password)"
+              echo "Connection string configured (value masked by AzDO). Deployment would proceed here."
+            displayName: "Use secret in deployment step (value masked in logs)"
+            # The secret variable is available to this step but will appear as
+            # *** in the pipeline log output.
